@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime
 from io import BytesIO
 
+import cloudinary
 import requests
 from dotenv import load_dotenv
 from flask import (
@@ -31,9 +32,9 @@ from werkzeug.utils import secure_filename
 load_dotenv()
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.getenv(
-    "SECRET_KEY", "chave-local-grafica-epa-altere-depois"
-)
+
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY")
+
 # Use no .env da WEB o IP do computador que executa a API, se for diferente.
 API_URL = os.getenv("API_URL", "http://192.168.0.8:5000").strip().rstrip("/")
 PROXIES_LOCAIS = {"http": None, "https": None}
