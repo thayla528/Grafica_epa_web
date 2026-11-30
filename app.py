@@ -1,255 +1,1108 @@
-import email
+import base64
+import json
 import os
-
+import uuid
+from datetime import datetime
+from io import BytesIO
 
 import requests
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify
-from flask_login import LoginManager, login_required, login_user, logout_user, current_user, UserMixin
+from dotenv import load_dotenv
+from flask import (
+    Flask,
+    abort,
+    flash,
+    redirect,
+    render_template,
+    request,
+    send_from_directory,
+    session,
+    url_for,
+)
+from flask_login import (
+    LoginManager,
+    UserMixin,
+    current_user,
+    login_required,
+    login_user,
+    logout_user,
+)
+from werkzeug.utils import secure_filename
 
+load_dotenv()
 
 app = Flask(__name__)
+app.config["SECRET_KEY"] = os.getenv(
+    "SECRET_KEY", "chave-local-grafica-epa-altere-depois"
+)
+# Use no .env da WEB o IP do computador que executa a API, se for diferente.
+API_URL = os.getenv("API_URL", "http://192.168.0.8:5000").strip().rstrip("/")
+PROXIES_LOCAIS = {"http": None, "https": None}
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
-# Chave de segurança para criptografia dos cookies da sessão
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'Grafica_EPA')
+# Documentos públicos são armazenados localmente na aplicação WEB.
+PASTA_DOCUMENTOS_PUBLICOS = os.path.join(
+    app.static_folder, "documentos_publicos"
+)
+ARQUIVO_DOCUMENTOS_PUBLICOS = os.path.join(
+    app.instance_path, "documentos_publicos.json"
+)
+os.makedirs(PASTA_DOCUMENTOS_PUBLICOS, exist_ok=True)
+os.makedirs(app.instance_path, exist_ok=True)
 
-# URL oficial da sua API de 1022 linhas que roda na porta 5003
-API_URL = 'http://127.0.0.1:5003'
+EXTENSOES_DOCUMENTOS = {".pdf", ".png", ".jpg", ".jpeg"}
 
-# Configuração explícita para contornar o proxy da rede do SENAI
-DESVIAR_PROXY = {"http": None, "https": None}
+# -----------------------------------------------------------------------------
+# LOGIN
+# -----------------------------------------------------------------------------
 
 login_manager = LoginManager()
 login_manager.init_app(app)
-login_manager.login_view = 'login'
+login_manager.login_view = "login"
+login_manager.login_message = "Entre no sistema para continuar."
+login_manager.login_message_category = "warning"
 
 
-class UserSession(UserMixin):
-    def __init__(self, id, nome=None):
-        self.id = id
+class UsuarioWeb(UserMixin):
+    def __init__(self, id_usuario, nome):
+        self.id = str(id_usuario)
         self.nome = nome
 
 
+@login_manager.user_loader
+def carregar_usuario(id_usuario):
+    if not session.get("token_jwt"):
+        return None
+    return UsuarioWeb(id_usuario, session.get("nome_usuario", "Funcionário"))
 
 
-@app.route('/login', methods=['GET', 'POST']) # Adicionado 'GET' para renderizar a página inicialmente
+# -----------------------------------------------------------------------------
+# FUNÇÕES AUXILIARES
+# -----------------------------------------------------------------------------
+
+def ler_token(token):
+    """Lê o payload do JWT para obter o ID e o nome do usuário."""
+    try:
+        parte = token.split(".")[1]
+        parte += "=" * (-len(parte) % 4)
+        conteudo = base64.urlsafe_b64decode(parte.encode("utf-8"))
+        return json.loads(conteudo.decode("utf-8"))
+    except (IndexError, ValueError, json.JSONDecodeError):
+        return {}
+
+
+def chamar_api(metodo, caminho, dados=None, parametros=None, arquivos=None):
+    """Faz uma chamada da WEB para a API, enviando o JWT da sessão."""
+    cabecalhos = {"Accept": "application/json"}
+    token = session.get("token_jwt")
+    if token:
+        cabecalhos["Authorization"] = f"Bearer {token}"
+
+    return requests.request(
+        method=metodo,
+        url=f"{API_URL}{caminho}",
+        json=dados,
+        params=parametros,
+        headers=cabecalhos,
+        files=arquivos,
+        timeout=15,
+        proxies=PROXIES_LOCAIS,
+    )
+
+
+def dados_json(resposta):
+    try:
+        resultado = resposta.json()
+        return resultado if isinstance(resultado, (dict, list)) else {}
+    except ValueError:
+        return {}
+
+
+def mensagem_erro(resposta, mensagem_padrao="Não foi possível concluir a operação."):
+    dados = dados_json(resposta)
+    if isinstance(dados, dict):
+        return (
+            dados.get("msg")
+            or dados.get("erro")
+            or dados.get("error")
+            or dados.get("mensagem")
+            or mensagem_padrao
+        )
+    return mensagem_padrao
+
+
+def sessao_expirada():
+    logout_user()
+    session.clear()
+    flash("Sua sessão expirou. Entre novamente.", "warning")
+    return redirect(url_for("login"))
+
+
+def inteiro_ou_none(valor):
+    try:
+        return int(valor) if valor not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def carregar_documentos_publicos():
+    try:
+        with open(ARQUIVO_DOCUMENTOS_PUBLICOS, "r", encoding="utf-8") as arquivo:
+            documentos = json.load(arquivo)
+        return documentos if isinstance(documentos, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def salvar_documento_publico(documento):
+    """Mantém somente o anexo publicado mais recente de cada produto."""
+    documentos = carregar_documentos_publicos()
+    documentos = [
+        item for item in documentos
+        if str(item.get("id_produto")) != str(documento["id_produto"])
+    ]
+    documentos.append(documento)
+
+    temporario = ARQUIVO_DOCUMENTOS_PUBLICOS + ".tmp"
+    with open(temporario, "w", encoding="utf-8") as arquivo:
+        json.dump(documentos, arquivo, ensure_ascii=False, indent=2)
+    os.replace(temporario, ARQUIVO_DOCUMENTOS_PUBLICOS)
+
+
+def listar_todas_paginas_api(caminho, chave_lista):
+    """Busca todas as páginas de um endpoint paginado da API."""
+    try:
+        resposta = chamar_api("GET", caminho, parametros={"page": 1})
+        if resposta.status_code == 401:
+            return []
+        if resposta.status_code != 200:
+            return []
+
+        dados = dados_json(resposta)
+        if not isinstance(dados, dict):
+            return []
+
+        itens = dados.get(chave_lista, [])
+        if not isinstance(itens, list):
+            return []
+
+        total_paginas = max(1, inteiro_ou_none(dados.get("total_pages")) or 1)
+        for pagina in range(2, total_paginas + 1):
+            resposta_pagina = chamar_api(
+                "GET", caminho, parametros={"page": pagina}
+            )
+            if resposta_pagina.status_code != 200:
+                break
+            dados_pagina = dados_json(resposta_pagina)
+            if not isinstance(dados_pagina, dict):
+                break
+            novos_itens = dados_pagina.get(chave_lista, [])
+            if not isinstance(novos_itens, list):
+                break
+            itens.extend(novos_itens)
+        return itens
+    except requests.RequestException:
+        return []
+
+
+def listar_materiais_api():
+    return listar_todas_paginas_api("/material", "materiais")
+
+
+def listar_produtos_api():
+    return listar_todas_paginas_api("/produto", "produtos")
+
+
+def listar_equipes_api():
+    return listar_todas_paginas_api("/equipe", "lista_equipe")
+
+
+def listar_jobs_api():
+    return listar_todas_paginas_api("/jobs", "jobs")
+
+
+def listar_funcionarios_api():
+    try:
+        resposta = chamar_api("GET", "/usuarios")
+        if resposta.status_code == 200:
+            resultado = dados_json(resposta)
+            return resultado if isinstance(resultado, list) else []
+    except requests.RequestException:
+        pass
+    return []
+
+
+# -----------------------------------------------------------------------------
+# INÍCIO, LOGIN E CADASTRO
+# -----------------------------------------------------------------------------
+
+@app.route("/")
+def inicio():
+    return redirect(url_for("documentos_publicos"))
+
+
+@app.route("/login", methods=["GET", "POST"])
 def login():
     if current_user.is_authenticated:
-        return redirect(url_for('login')) # Ajustado para redirecionar para uma rota válida existente
+        return redirect(url_for("dashboard"))
 
-    if request.method == 'POST':
-        credenciais = {
-            "email": request.form.get('email'),
-            "senha": request.form.get('senha'),
-        }
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip()
+        senha = request.form.get("senha") or ""
+
+        if not email or not senha:
+            flash("Informe o e-mail e a senha.", "danger")
+            return render_template("login.html")
+
         try:
-            resposta = requests.post(f"{API_URL}/login", json=credenciais, timeout=5, proxies=DESVIAR_PROXY)
-            if resposta.status_code == 200:
-                dados_resposta = resposta.json()
-                user_id = dados_resposta.get('user_id')
-                user_name = dados_resposta.get('nome')
+            resposta = chamar_api(
+                "POST", "/login", dados={"email": email, "senha": senha}
+            )
+            dados = dados_json(resposta)
 
-                # Salva o nome na sessão do Flask para o load_user ler depois
-                session['user_name'] = user_name
-                session.modified = True
+            if resposta.status_code == 200 and dados.get("access_token"):
+                token = dados["access_token"]
+                informacoes = ler_token(token)
+                id_usuario = (
+                    informacoes.get("id_funcinario")
+                    or informacoes.get("sub")
+                    or email
+                )
+                nome_usuario = informacoes.get("nome") or email.split("@")[0]
 
-                # Passa o ID e o Nome para a instância da sessão
-                user = UserSession(id=user_id, nome=user_name)
-                login_user(user)
+                session.clear()
+                session["token_jwt"] = token
+                session["nome_usuario"] = nome_usuario
+                session["id_usuario"] = str(id_usuario)
+                login_user(UsuarioWeb(id_usuario, nome_usuario))
+                flash(f"Bem-vindo(a), {nome_usuario}!", "success")
+                return redirect(url_for("dashboard"))
 
-                flash('Login realizado com sucesso!', 'success')
-                return redirect(url_for('login'))
-            else:
-                dados_erro = resposta.json()
-                erro = dados_erro.get('error') or dados_erro.get('erro') or 'Credenciais inválidas.'
-                flash(erro, 'danger')
-        except requests.exceptions.RequestException as e:
-            print(f"\n[ERRO DE CONEXÃO NO LOGIN]: {e}\n")
-            flash('Erro de conexão com o servidor login (API fora do ar).', 'danger')
+            flash(mensagem_erro(resposta, "E-mail ou senha inválidos."), "danger")
+        except requests.RequestException:
+            flash(
+                f"Não foi possível conectar à API em {API_URL}. Confira se ela está ligada.",
+                "danger",
+            )
 
-    return render_template('login.html')
+    return render_template("login.html")
 
 
-@app.route('/usuarios', methods=['GET', 'POST']) # Adicionado 'GET' para renderizar a página inicialmente
+@app.route("/cadastro", methods=["GET", "POST"])
+@app.route("/usuarios", methods=["GET", "POST"])
 def cadastro():
-    if current_user.is_authenticated:
-        return redirect(url_for('cadastro'))
+    if request.method == "GET":
+        return render_template("cadastro.html")
 
-    if request.method == 'POST':
-        dados_usuario = {
-            "nome": request.form.get('nome'),
-            "email": request.form.get('email'),
-            "senha": request.form.get('senha'),
-            "cpf": request.form.get('cpf'),
-        }
-        try:
-            resposta = requests.post(f"{API_URL}/usuarios", json=dados_usuario, timeout=5, proxies=DESVIAR_PROXY)
-            if resposta.status_code == 201:
-                flash('Cadastro realizado com sucesso! Faça login.', 'success')
-                return redirect(url_for('login'))
-            else:
-                dados_erro = resposta.json()
-                erro = dados_erro.get('error') or dados_erro.get('erro') or 'Erro ao cadastrar.'
-                flash(erro, 'danger')
-        except requests.exceptions.RequestException as e:
-            print(f"\n[ERRO DE CONEXÃO NO CADASTRO]: {e}\n")
-            flash('Erro de conexão com o servidor cadastro (API fora do ar).', 'danger')
+    nome = (request.form.get("nome") or "").strip()
+    email = (request.form.get("email") or "").strip()
+    cpf = "".join(
+        caractere for caractere in (request.form.get("cpf") or "")
+        if caractere.isdigit()
+    )
+    senha = request.form.get("senha") or ""
+    confirmar_senha = request.form.get("confirmar_senha") or ""
 
-    return render_template('cadastro.html')
-
-
-@app.route('/material', methods=['GET', 'POST'])
-@login_required
-def api_material():
-    if request.method == 'POST':
-        dados_formulario = {
-            "produtos_vincular": request.form.get('produtos_vincular'),
-            "id_material": request.form.get('id_equipe'),
-            "produtos_vinculados": request.form.get('produtos_vincular'),
-            "codigo_material": request.form.get('codigo_material'),
-            "descriçao_material": request.form.get('descriçao_material'),
-            "unidade_medida": request.form.get('unidade_medida'),
-
-        }
-        try:
-            resposta = requests.post(f"{API_URL}/material", json=dados_formulario, timeout=5, proxies=DESVIAR_PROXY)
-            if resposta.status_code == 201:
-                flash('material de distribuição cadastrado com sucesso!', 'success')
-                return redirect(url_for('visualizar_material'))
-            elif resposta.status_code in [400, 409]:
-                flash(resposta.json().get('erro'), 'warning')
-        except requests.exceptions.RequestException:
-            flash('Servidor material offline.', 'danger')
-
-    # CORREÇÃO: Aponta para o nome real do arquivo físico na sua pasta
-    return render_template('api_material.html')
-
-@app.route('/equipe')
-@login_required
-def montar_equipe():
-    # CAPTURA: Pega a página atual da URL (padrão é 1)
-    page = request.args.get('page', 1, type=int)
+    if not all((nome, email, cpf, senha)):
+        flash("Preencha nome, CPF, e-mail e senha.", "danger")
+        return render_template("cadastro.html")
+    if len(cpf) != 11:
+        flash("O CPF deve conter 11 números.", "danger")
+        return render_template("cadastro.html")
+    if senha != confirmar_senha:
+        flash("A senha e a confirmação estão diferentes.", "danger")
+        return render_template("cadastro.html")
 
     try:
-        # ENVIO: Passa o parâmetro page na requisição para a API
-        resposta = requests.get(f"{API_URL}/equipe", params={"page": page}, timeout=5, proxies=DESVIAR_PROXY)
-        if resposta.status_code == 200:
-            dados = resposta.json()
-            return render_template(
-                'montar_equipe.html',
-                equipe=dados.get('montar_equipe', []),
-                current_page=dados.get('current_page', 1),
-                total_pages=dados.get('total_pages', 1),
-                total_items=dados.get('total_items', 0)
+        resposta = chamar_api(
+            "POST",
+            "/usuarios",
+            dados={"nome": nome, "email": email, "cpf": cpf, "senha": senha},
+        )
+        if resposta.status_code == 201:
+            flash(
+                "Cadastro realizado! Agora entre com seu e-mail e sua senha.",
+                "success",
             )
-        else:
-            flash('Erro ao carregar equipe de distribuição.', 'warning')
-    except requests.exceptions.RequestException as e:
-        print(f"Erro: {e}")
-        flash('Servidor equipe offline.', 'danger')
+            return redirect(url_for("login"))
+        flash(
+            mensagem_erro(resposta, "Não foi possível realizar o cadastro."),
+            "danger",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
 
-    return render_template('equipe.html', equipe=[], current_page=1, total_pages=1, total_items=0)
+    return render_template("cadastro.html")
 
 
-@app.route('/material')
+@app.route("/sair")
 @login_required
-def api_material():
-    # CAPTURA: Pega a página atual da URL (padrão é 1)
-    page = request.args.get('page', 1, type=int)
+def sair():
+    logout_user()
+    session.clear()
+    flash("Você saiu do sistema.", "info")
+    return redirect(url_for("login"))
+
+
+# -----------------------------------------------------------------------------
+# DASHBOARD
+# -----------------------------------------------------------------------------
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    try:
+        resposta = chamar_api("GET", "/dashboard/indicadores")
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            indicadores = dados_json(resposta).get("indicadores", {})
+            return render_template("dashboard.html", indicadores=indicadores)
+        flash(
+            mensagem_erro(resposta, "Não foi possível carregar o painel."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash(
+            "A API está indisponível. O painel não conseguiu carregar os indicadores.",
+            "danger",
+        )
+
+    return render_template("dashboard.html", indicadores={})
+
+
+# -----------------------------------------------------------------------------
+# FUNCIONÁRIOS
+# -----------------------------------------------------------------------------
+
+@app.route("/funcionarios")
+@login_required
+def funcionarios():
+    try:
+        resposta = chamar_api("GET", "/usuarios")
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            lista = dados_json(resposta)
+            if isinstance(lista, list):
+                return render_template("funcionarios.html", funcionarios=lista)
+        flash(
+            mensagem_erro(resposta, "Não foi possível carregar os funcionários."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    return render_template("funcionarios.html", funcionarios=[])
+
+
+# -----------------------------------------------------------------------------
+# EQUIPES E MEMBROS
+# -----------------------------------------------------------------------------
+
+@app.route("/equipes")
+@app.route("/equipe")
+@login_required
+def equipes():
+    pagina = max(1, request.args.get("page", 1, type=int))
+    try:
+        resposta = chamar_api("GET", "/equipe", parametros={"page": pagina})
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            dados = dados_json(resposta)
+            return render_template(
+                "equipes.html",
+                equipes=dados.get("lista_equipe", []),
+                pagina=dados.get("current_page", 1),
+                total_paginas=max(1, dados.get("total_pages", 1)),
+                total=dados.get("total_equipe", 0),
+            )
+        flash(
+            mensagem_erro(resposta, "Não foi possível listar as equipes."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API para carregar as equipes.", "danger")
+    return render_template(
+        "equipes.html", equipes=[], pagina=1, total_paginas=1, total=0
+    )
+
+
+@app.route("/equipes/nova", methods=["GET", "POST"])
+@login_required
+def nova_equipe():
+    if request.method == "POST":
+        cpf = "".join(
+            caractere for caractere in (request.form.get("cpf") or "")
+            if caractere.isdigit()
+        )
+        nome_equipe = (request.form.get("nome_equipe") or "").strip()
+
+        if not cpf or not nome_equipe:
+            flash("Informe o CPF do responsável e o nome da equipe.", "danger")
+            return render_template("equipe_form.html")
+
+        try:
+            resposta = chamar_api(
+                "POST", "/equipe",
+                dados={"cpf": cpf, "nome_equipe": nome_equipe},
+            )
+            if resposta.status_code == 201:
+                flash("Equipe cadastrada com sucesso!", "success")
+                return redirect(url_for("equipes"))
+            if resposta.status_code == 401:
+                return sessao_expirada()
+            flash(
+                mensagem_erro(resposta, "Não foi possível cadastrar a equipe."),
+                "danger",
+            )
+        except requests.RequestException:
+            flash("Não foi possível conectar à API.", "danger")
+
+    return render_template("equipe_form.html")
+
+
+@app.route("/equipes/<int:id_equipe>")
+@login_required
+def detalhe_equipe(id_equipe):
+    try:
+        resposta = chamar_api("GET", f"/api/equipe/{id_equipe}")
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            return render_template(
+                "equipe_detalhe.html", equipe=dados_json(resposta)
+            )
+        flash(mensagem_erro(resposta, "Equipe não encontrada."), "warning")
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    return redirect(url_for("equipes"))
+
+
+@app.route("/equipes/<int:id_equipe>/membros/adicionar", methods=["POST"])
+@login_required
+def adicionar_membro(id_equipe):
+    cpf = "".join(
+        caractere for caractere in (request.form.get("cpf") or "")
+        if caractere.isdigit()
+    )
+    try:
+        resposta = chamar_api(
+            "POST", f"/equipe/{id_equipe}/membros", dados={"cpf": cpf}
+        )
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 201:
+            flash(mensagem_erro(resposta, "Funcionário adicionado à equipe."), "success")
+        else:
+            flash(
+                mensagem_erro(resposta, "Não foi possível adicionar o funcionário."),
+                "danger",
+            )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    return redirect(url_for("detalhe_equipe", id_equipe=id_equipe))
+
+
+@app.route("/equipes/<int:id_equipe>/membros/trocar", methods=["POST"])
+@login_required
+def trocar_membro(id_equipe):
+    cpf_antigo = "".join(
+        caractere for caractere in (request.form.get("cpf_antigo") or "")
+        if caractere.isdigit()
+    )
+    cpf_novo = "".join(
+        caractere for caractere in (request.form.get("cpf_novo") or "")
+        if caractere.isdigit()
+    )
+    try:
+        resposta = chamar_api(
+            "PUT",
+            f"/equipe/{id_equipe}/membros",
+            dados={"cpf_antigo": cpf_antigo, "cpf_novo": cpf_novo},
+        )
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            flash(mensagem_erro(resposta, "Membro substituído com sucesso."), "success")
+        else:
+            flash(
+                mensagem_erro(resposta, "Não foi possível substituir o membro."),
+                "danger",
+            )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    return redirect(url_for("detalhe_equipe", id_equipe=id_equipe))
+
+
+@app.route(
+    "/equipes/<int:id_equipe>/membros/<int:id_funcionario>/remover",
+    methods=["POST"],
+)
+@login_required
+def remover_membro(id_equipe, id_funcionario):
+    try:
+        # A API não usa o sufixo /remover; o ID do membro encerra a URL.
+        resposta = chamar_api(
+            "DELETE", f"/equipe/{id_equipe}/membros/{id_funcionario}"
+        )
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            flash("Membro removido da equipe.", "success")
+        else:
+            flash(
+                mensagem_erro(resposta, "Não foi possível remover o membro."),
+                "danger",
+            )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    return redirect(url_for("detalhe_equipe", id_equipe=id_equipe))
+
+
+# -----------------------------------------------------------------------------
+# JOBS
+# -----------------------------------------------------------------------------
+
+@app.route("/jobs", methods=["GET", "POST"])
+@login_required
+def jobs():
+    pagina = max(1, request.args.get("page", 1, type=int))
+
+    if request.method == "POST":
+        descricao = (request.form.get("descricao") or "").strip()
+        formato = (request.form.get("formato") or "").strip() or "Padrão"
+
+        if not descricao:
+            flash("A descrição do Job é obrigatória.", "danger")
+            return redirect(url_for("jobs"))
+
+        try:
+            resposta = chamar_api(
+                "POST", "/jobs", dados={"descricao": descricao, "formato": formato}
+            )
+            if resposta.status_code == 401:
+                return sessao_expirada()
+            if resposta.status_code == 201:
+                flash("Job cadastrado com sucesso!", "success")
+                return redirect(url_for("jobs"))
+            flash(
+                mensagem_erro(resposta, "Não foi possível cadastrar o Job."),
+                "danger",
+            )
+        except requests.RequestException:
+            flash("Não foi possível conectar à API para cadastrar o Job.", "danger")
+        return redirect(url_for("jobs"))
 
     try:
-        # ENVIO: Passa o parâmetro page na requisição para a API
-        resposta = requests.get(f"{API_URL}/material", params={"page": page}, timeout=5, proxies=DESVIAR_PROXY)
+        resposta = chamar_api("GET", "/jobs", parametros={"page": pagina})
+        if resposta.status_code == 401:
+            return sessao_expirada()
         if resposta.status_code == 200:
-            dados = resposta.json()
+            dados = dados_json(resposta)
             return render_template(
-                'material.html',
-                material=dados.get('material', []),
-                current_page=dados.get('current_page', 1),
-                total_pages=dados.get('total_pages', 1),
-                total_items=dados.get('total_items', 0)
+                "jobs.html",
+                jobs=dados.get("jobs", []),
+                current_page=dados.get("current_page", 1),
+                total_pages=max(1, dados.get("total_pages", 1)),
+                total_items=dados.get("total_items", 0),
             )
-        else:
-            flash('Erro ao carregar material de distribuição.', 'warning')
-    except requests.exceptions.RequestException as e:
-        print(f"Erro: {e}")
-        flash('Servidor material offline.', 'danger')
+        flash(
+            mensagem_erro(resposta, "Não foi possível carregar os Jobs."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API para carregar os Jobs.", "danger")
 
-    return render_template('material.html', material=[], current_page=1, total_pages=1, total_items=0)
+    return render_template(
+        "jobs.html", jobs=[], current_page=1, total_pages=1, total_items=0
+    )
 
 
-
-@app.route('/produçao')
+@app.route("/jobs/<int:id_job>/status", methods=["POST"])
 @login_required
-def a_produçao():
-    # CAPTURA: Pega a página atual da URL (padrão é 1)
-    page = request.args.get('page', 1, type=int)
+def atualizar_status_job_web(id_job):
+    novo_status = (request.form.get("status") or "").strip()
+    status_permitidos = {
+        "Aguardando Produção", "Em Produção", "Concluído"
+    }
+
+    if novo_status not in status_permitidos:
+        flash("Status inválido.", "danger")
+        return redirect(url_for("jobs"))
 
     try:
-        # ENVIO: Passa o parâmetro page na requisição para a API
-        resposta = requests.get(f"{API_URL}/produçao", params={"page": page}, timeout=5, proxies=DESVIAR_PROXY)
+        resposta = chamar_api(
+            "PUT", f"/job/{id_job}/status", dados={"status": novo_status}
+        )
+        if resposta.status_code == 401:
+            return sessao_expirada()
         if resposta.status_code == 200:
-            dados = resposta.json()
-            return render_template(
-                'produçao.html',
-                produçao=dados.get('produçao', []),
-                current_page=dados.get('current_page', 1),
-                total_pages=dados.get('total_pages', 1),
-                total_items=dados.get('total_items', 0)
-            )
+            flash(f"Status do Job #{id_job} atualizado com sucesso!", "success")
         else:
-            flash('Erro ao carregar produçao de distribuição.', 'warning')
-    except requests.exceptions.RequestException as e:
-        print(f"Erro: {e}")
-        flash('Servidor produçao offline.', 'danger')
+            flash(
+                mensagem_erro(resposta, "Não foi possível atualizar o status."),
+                "danger",
+            )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API para atualizar o status.", "danger")
 
-    return render_template('produçao.html', produçao=[], current_page=1, total_pages=1, total_items=0)
+    return redirect(url_for("jobs"))
 
 
-@app.route('/equipe', methods=['GET', 'POST'])
+# -----------------------------------------------------------------------------
+# PRODUTOS
+# -----------------------------------------------------------------------------
+
+@app.route("/produtos")
 @login_required
-def api_equipe():
-    if request.method == 'POST':
-        dados_formulario = {
-            "cpf_informados": request.form.get('cpf_informados'),
-            "nome_da_equipe": request.form.get('nome_da_equipe'),
+def produtos():
+    pagina = max(1, request.args.get("page", 1, type=int))
+    try:
+        resposta = chamar_api("GET", "/produto", parametros={"page": pagina})
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            dados = dados_json(resposta)
+            return render_template(
+                "produtos.html",
+                produtos=dados.get("produtos", []),
+                pagina=dados.get("current_page", 1),
+                total_paginas=max(1, dados.get("total_pages", 1)),
+                total=dados.get("total_items", 0),
+            )
+        flash(
+            mensagem_erro(resposta, "Não foi possível listar os produtos."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "produtos.html", produtos=[], pagina=1, total_paginas=1, total=0
+    )
+
+
+@app.route("/produtos/novo", methods=["GET", "POST"])
+@login_required
+def novo_produto():
+    # Carrega os Jobs e materiais para preencher os dois seletores do formulário.
+    jobs_disponiveis = listar_jobs_api()
+    materiais_disponiveis = listar_materiais_api()
+
+    if request.method == "POST":
+        descricao = (request.form.get("descricao") or "").strip()
+        quantidade = (request.form.get("quantidade_planejada") or "").strip()
+        formato = (request.form.get("formato") or "").strip() or "Padrão"
+        job_id = inteiro_ou_none(request.form.get("job_id"))
+        material_id = inteiro_ou_none(request.form.get("material_id"))
+
+        if not descricao or not quantidade or not job_id:
+            flash("Informe o Job, a descrição e a quantidade planejada.", "danger")
+        else:
+            dados = {
+                "job_id": job_id,
+                "descricao": descricao,
+                "quantidade_planejada": quantidade,
+                "formato": formato,
+            }
+            if material_id:
+                dados["material_id"] = material_id
+
+            try:
+                resposta = chamar_api("POST", "/produto", dados=dados)
+                if resposta.status_code == 401:
+                    return sessao_expirada()
+                if resposta.status_code == 201:
+                    flash("Produto cadastrado e vinculado ao Job!", "success")
+                    return redirect(url_for("produtos"))
+                flash(
+                    mensagem_erro(resposta, "Não foi possível cadastrar o produto."),
+                    "danger",
+                )
+            except requests.RequestException:
+                flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "produto_form.html",
+        jobs=jobs_disponiveis,
+        materiais=materiais_disponiveis,
+    )
+
+
+@app.route("/produtos/<int:id_produto>/arquivo", methods=["POST"])
+@login_required
+def enviar_arquivo_produto(id_produto):
+    arquivo = request.files.get("arquivo")
+
+    if not arquivo or not arquivo.filename:
+        flash("Escolha um arquivo PDF, PNG ou JPG.", "warning")
+        return redirect(url_for("produtos"))
+
+    nome_original = os.path.basename(arquivo.filename.replace("\\", "/"))
+    nome_seguro = secure_filename(nome_original)
+    extensao = os.path.splitext(nome_seguro)[1].lower()
+
+    if extensao not in EXTENSOES_DOCUMENTOS:
+        flash("Formato inválido. Envie PDF, PNG ou JPG.", "danger")
+        return redirect(url_for("produtos"))
+
+    conteudo = arquivo.read()
+    if not conteudo:
+        flash("O arquivo está vazio.", "warning")
+        return redirect(url_for("produtos"))
+
+    nome_publico = f"produto_{id_produto}_{uuid.uuid4().hex}{extensao}"
+
+    try:
+        resposta = chamar_api(
+            "POST",
+            f"/produto/{id_produto}/upload",
+            arquivos={
+                "arquivo": (
+                    nome_original,
+                    BytesIO(conteudo),
+                    arquivo.mimetype or "application/octet-stream",
+                )
+            },
+        )
+
+        if resposta.status_code == 401:
+            return sessao_expirada()
+
+        if resposta.status_code == 200:
+            caminho_publico = os.path.join(PASTA_DOCUMENTOS_PUBLICOS, nome_publico)
+            with open(caminho_publico, "wb") as destino:
+                destino.write(conteudo)
+
+            salvar_documento_publico({
+                "id_produto": id_produto,
+                "nome_original": nome_original,
+                "arquivo_nome": nome_publico,
+                "extensao": extensao.lstrip("."),
+                "data_envio": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            })
+            flash("Arquivo enviado e publicado com sucesso!", "success")
+        else:
+            flash(
+                mensagem_erro(resposta, "Não foi possível enviar o arquivo."),
+                "danger",
+            )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+    except OSError:
+        app.logger.exception("Erro ao publicar o documento na WEB.")
+        flash(
+            "A API recebeu o arquivo, mas a publicação na WEB falhou.",
+            "warning",
+        )
+
+    return redirect(url_for("produtos"))
+
+
+# -----------------------------------------------------------------------------
+# DOCUMENTOS PÚBLICOS (SEM LOGIN)
+# -----------------------------------------------------------------------------
+
+@app.route("/documentos")
+def documentos_publicos():
+    documentos = carregar_documentos_publicos()
+    documentos = [
+        documento for documento in reversed(documentos)
+        if os.path.isfile(
+            os.path.join(
+                PASTA_DOCUMENTOS_PUBLICOS,
+                documento.get("arquivo_nome", ""),
+            )
+        )
+    ]
+    return render_template("documentos_publicos.html", documentos=documentos)
+
+
+@app.route("/documentos/arquivo/<path:nome_arquivo>")
+def arquivo_publico(nome_arquivo):
+    nome_seguro = secure_filename(os.path.basename(nome_arquivo))
+    if nome_seguro != nome_arquivo:
+        abort(404)
+
+    extensao = os.path.splitext(nome_seguro)[1].lower()
+    if extensao not in EXTENSOES_DOCUMENTOS:
+        abort(404)
+
+    return send_from_directory(
+        PASTA_DOCUMENTOS_PUBLICOS,
+        nome_seguro,
+        as_attachment=False,
+        conditional=True,
+    )
+
+
+# -----------------------------------------------------------------------------
+# MATERIAIS
+# -----------------------------------------------------------------------------
+
+@app.route("/materiais")
+@login_required
+def materiais():
+    pagina = max(1, request.args.get("page", 1, type=int))
+    try:
+        resposta = chamar_api("GET", "/material", parametros={"page": pagina})
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            dados = dados_json(resposta)
+            return render_template(
+                "materiais.html",
+                materiais=dados.get("materiais", []),
+                pagina=dados.get("current_page", 1),
+                total_paginas=max(1, dados.get("total_pages", 1)),
+                total=dados.get("total_items", 0),
+            )
+        flash(
+            mensagem_erro(resposta, "Não foi possível listar os materiais."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "materiais.html", materiais=[], pagina=1, total_paginas=1, total=0
+    )
+
+
+@app.route("/materiais/novo", methods=["GET", "POST"])
+@login_required
+def novo_material():
+    produtos_disponiveis = listar_produtos_api()
+
+    if request.method == "POST":
+        descricao = (request.form.get("descricao_material") or "").strip()
+        unidade = (request.form.get("unidade_medida") or "").strip()
+        produto_id = inteiro_ou_none(request.form.get("fk_id_produto"))
+
+        if not descricao or not unidade:
+            flash("Preencha a descrição e a unidade de medida.", "danger")
+            return render_template(
+                "material_form.html", produtos=produtos_disponiveis
+            )
+
+        dados = {
+            "descricao_material": descricao,
+            "unidade_medida": unidade,
+        }
+        if produto_id:
+            dados["fk_id_produto"] = produto_id
+
+        try:
+            resposta = chamar_api("POST", "/material", dados=dados)
+            if resposta.status_code == 401:
+                return sessao_expirada()
+            if resposta.status_code == 201:
+                flash("Material cadastrado com sucesso!", "success")
+                return redirect(url_for("materiais"))
+            flash(
+                mensagem_erro(resposta, "Não foi possível cadastrar o material."),
+                "danger",
+            )
+        except requests.RequestException:
+            flash("Não foi possível conectar à API.", "danger")
+
+    return render_template("material_form.html", produtos=produtos_disponiveis)
+
+
+# -----------------------------------------------------------------------------
+# PRODUÇÃO
+# -----------------------------------------------------------------------------
+
+@app.route("/producao")
+@login_required
+def producao():
+    pagina = max(1, request.args.get("page", 1, type=int))
+    data_filtro = request.args.get("data_producao", "").strip()
+    funcionario_filtro = request.args.get("fk_id_funcinario", "").strip()
+    parametros = {"page": pagina}
+    if data_filtro:
+        parametros["data_producao"] = data_filtro
+    if funcionario_filtro:
+        parametros["fk_id_funcinario"] = funcionario_filtro
+
+    try:
+        resposta = chamar_api("GET", "/producao", parametros=parametros)
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            dados = dados_json(resposta)
+            return render_template(
+                "producao.html",
+                producoes=dados.get("producao", []),
+                pagina=dados.get("current_page", 1),
+                total_paginas=max(1, dados.get("total_pages", 1)),
+                total=dados.get("total_items", 0),
+                data_filtro=data_filtro,
+                funcionario_filtro=funcionario_filtro,
+            )
+        flash(
+            mensagem_erro(resposta, "Não foi possível listar a produção."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "producao.html",
+        producoes=[],
+        pagina=1,
+        total_paginas=1,
+        total=0,
+        data_filtro=data_filtro,
+        funcionario_filtro=funcionario_filtro,
+    )
+
+
+@app.route("/producao/nova", methods=["GET", "POST"])
+@login_required
+def nova_producao():
+    equipes_disponiveis = listar_equipes_api()
+    funcionarios_disponiveis = listar_funcionarios_api()
+
+    if request.method == "POST":
+        dados = {
+            "fk_id_funcinario": inteiro_ou_none(
+                request.form.get("fk_id_funcinario")
+            ),
+            "fk_id_equipe": inteiro_ou_none(request.form.get("fk_id_equipe")),
+            "hora_inicio_rodagem": (
+                request.form.get("hora_inicio_rodagem") or ""
+            ).strip(),
+            "hora_fim_rodagem": (
+                request.form.get("hora_fim_rodagem") or ""
+            ).strip(),
+            "material_perda": (request.form.get("material_perda") or "").strip(),
+            "quantidade_produto": (
+                request.form.get("quantidade_produto") or ""
+            ).strip(),
+        }
+
+        obrigatorios = (
+            dados["hora_inicio_rodagem"],
+            dados["hora_fim_rodagem"],
+            dados["material_perda"],
+            dados["quantidade_produto"],
+        )
+        if not all(obrigatorios):
+            flash(
+                "Preencha os horários, a perda de material e a quantidade produzida.",
+                "danger",
+            )
+            return render_template(
+                "producao_form.html",
+                equipes=equipes_disponiveis,
+                funcionarios=funcionarios_disponiveis,
+            )
+
+        try:
+            resposta = chamar_api("POST", "/producao", dados=dados)
+            if resposta.status_code == 401:
+                return sessao_expirada()
+            if resposta.status_code == 201:
+                flash("Produção cadastrada com sucesso!", "success")
+                return redirect(url_for("producao"))
+            flash(
+                mensagem_erro(resposta, "Não foi possível cadastrar a produção."),
+                "danger",
+            )
+        except requests.RequestException:
+            flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "producao_form.html",
+        equipes=equipes_disponiveis,
+        funcionarios=funcionarios_disponiveis,
+    )
+
+
+# -----------------------------------------------------------------------------
+# TURNOS
+# -----------------------------------------------------------------------------
+
+@app.route("/turnos")
+@login_required
+def turnos():
+    pagina = max(1, request.args.get("page", 1, type=int))
+    try:
+        resposta = chamar_api("GET", "/turno", parametros={"page": pagina})
+        if resposta.status_code == 401:
+            return sessao_expirada()
+        if resposta.status_code == 200:
+            dados = dados_json(resposta)
+            return render_template(
+                "turnos.html",
+                turnos=dados.get("turnos", []),
+                pagina=dados.get("current_page", 1),
+                total_paginas=max(1, dados.get("total_pages", 1)),
+                total=dados.get("total_items", 0),
+            )
+        flash(
+            mensagem_erro(resposta, "Não foi possível listar os turnos."),
+            "warning",
+        )
+    except requests.RequestException:
+        flash("Não foi possível conectar à API.", "danger")
+
+    return render_template(
+        "turnos.html", turnos=[], pagina=1, total_paginas=1, total=0
+    )
+
+
+@app.route("/turnos/novo", methods=["GET", "POST"])
+@login_required
+def novo_turno():
+    equipes_disponiveis = listar_equipes_api()
+
+    if request.method == "POST":
+        id_equipe = inteiro_ou_none(request.form.get("fk_id_equipe"))
+        nome_equipe = (request.form.get("nome_equipe") or "").strip()
+        hora_inicio = (request.form.get("hora_inicio") or "").strip()
+        hora_fim = (request.form.get("hora_fim") or "").strip()
+
+        if not all((nome_equipe, hora_inicio, hora_fim)):
+            flash(
+                "Preencha nome da equipe, horário inicial e horário final.",
+                "danger",
+            )
+            return render_template("turno_form.html", equipes=equipes_disponiveis)
+
+        dados = {
+            "fk_id_equipe": id_equipe,
+            "nome_equipe": nome_equipe,
+            "hora_inicio": hora_inicio,
+            "hora_fim": hora_fim,
         }
         try:
-            resposta = requests.post(f"{API_URL}/equipe", json=dados_formulario, timeout=5, proxies=DESVIAR_PROXY)
+            resposta = chamar_api("POST", "/turno", dados=dados)
+            if resposta.status_code == 401:
+                return sessao_expirada()
             if resposta.status_code == 201:
-                flash('equipe de distribuição cadastrado com sucesso!', 'success')
-                return redirect(url_for('visualizar_material'))
-            elif resposta.status_code in [400, 409]:
-                flash(resposta.json().get('erro'), 'warning')
-        except requests.exceptions.RequestException:
-            flash('Servidor equipe offline.', 'danger')
+                flash("Turno cadastrado com sucesso!", "success")
+                return redirect(url_for("turnos"))
+            flash(
+                mensagem_erro(resposta, "Não foi possível cadastrar o turno."),
+                "danger",
+            )
+        except requests.RequestException:
+            flash("Não foi possível conectar à API.", "danger")
 
-    # CORREÇÃO: Aponta para o nome real do arquivo físico na sua pasta
-    return render_template('api_equipe.html')
-
-@app.route('/produçao', methods=['GET', 'POST'])
-@login_required
-def a_produçao():
-    if request.method == 'POST':
-        dados_formulario = {
-            "hora_inico_env": request.form.get('hora_inico_env'),
-            "hora_fim_env": request.form.get('hora_fim_env'),
-        }
-        try:
-            resposta = requests.post(f"{API_URL}/produçao", json=dados_formulario, timeout=5, proxies=DESVIAR_PROXY)
-            if resposta.status_code == 201:
-                flash('produçao de distribuição cadastrado com sucesso!', 'success')
-                return redirect(url_for('visualizar_produçao'))
-            elif resposta.status_code in [400, 409]:
-                flash(resposta.json().get('erro'), 'warning')
-        except requests.exceptions.RequestException:
-            flash('Servidor produçao offline.', 'danger')
-
-    # CORREÇÃO: Aponta para o nome real do arquivo físico na sua pasta
-    return render_template('produçao.html')
+    return render_template("turno_form.html", equipes=equipes_disponiveis)
 
 
+# -----------------------------------------------------------------------------
+# ERROS DE UPLOAD
+# -----------------------------------------------------------------------------
+
+@app.errorhandler(413)
+def arquivo_muito_grande(_erro):
+    flash("O arquivo excede o limite de 16 MB.", "danger")
+    return redirect(url_for("produtos"))
 
 
-if __name__ == '__main__':
-    # Roda na porta 5002 sem dar conflito com a API
-    app.run(debug=True, port=5002, host="0.0.0.0")
+if __name__ == "__main__":
+    app.run(debug=True, port=5002, host="127.0.0.1")
